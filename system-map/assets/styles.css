@@ -637,7 +637,18 @@ button.row-pick[aria-pressed="true"] {
 
 .flow-read h3, .message-list { margin-top: 0; }
 
-.flow-read ol, .message-list {
+.flow-read h4 {
+  margin: 16px 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.flow-plain p { margin: 8px 0; line-height: 1.5; }
+
+.flow-read ol, .flow-read ul, .message-list {
   margin: 8px 0 0;
   padding-left: 1.4em;
 }

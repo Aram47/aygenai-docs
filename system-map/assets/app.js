@@ -23,14 +23,70 @@ class EndpointFlowView {
   html(endpoint) {
     const title = `<h3>${Html.esc(this.app.t('flow.title'))}</h3>`;
     if (!endpoint) return `${title}<p class="empty">${Html.esc(this.app.t('flow.hint'))}</p>`;
+    return `${title}${this.#plain(endpoint)}${this.#trace(endpoint)}`;
+  }
+
+  #plain(endpoint) {
+    const steps = endpoint.steps || [];
+    const enter = steps[0] || { class: '', method: endpoint.handler, verb: endpoint.verb, path: endpoint.path };
+    const calls = steps.filter((step) => step.kind === 'call');
+    const publishes = steps.filter((step) => step.kind === 'publish');
+    const guards = endpoint.logic?.guards || [];
+    const parts = [`<h4>${Html.esc(this.app.t('flow.plainTitle'))}</h4>`];
+    parts.push(`<p>${Html.esc(this.#fill('flow.plainLead', enter))}</p>`);
+    if (calls[0]) parts.push(`<p>${Html.esc(this.#fill('flow.plainHand', calls[0]))}</p>`);
+    if (guards.length) parts.push(this.#guards(guards));
+    const actions = calls.slice(1).map((step) => this.#fill(`flow.actions.${this.#action(step.method)}`, step));
+    const notes = publishes.map((step) => this.#line(step));
+    const work = [...actions, ...notes];
+    if (work.length) {
+      parts.push(`<p>${Html.esc(this.app.t('flow.then'))}</p><ul>${work.map((line) => `<li>${Html.esc(line)}</li>`).join('')}</ul>`);
+    } else if (!calls.length) {
+      parts.push(`<p>${Html.esc(this.#fill('flow.alone', enter))}</p>`);
+    }
+    parts.push(`<p>${Html.esc(this.app.t('flow.returns'))}</p>`);
+    return `<div class="flow-plain">${parts.join('')}</div>`;
+  }
+
+  #guards(guards) {
+    const groups = [];
+    for (const guard of guards) {
+      const last = groups.at(-1);
+      if (last && last.code === guard.code) last.messages.push(guard.message);
+      else groups.push({ code: guard.code, messages: [guard.message] });
+    }
+    const blocks = groups.map((group) => {
+      const label = this.app.t(`flow.codes.${group.code}`) || this.app.t('flow.codes.error');
+      const items = group.messages.map((message) => `<li>${Html.esc(message)}</li>`).join('');
+      return `<p>${Html.esc(label)}</p><ul>${items}</ul>`;
+    }).join('');
+    return `<p>${Html.esc(this.app.t('flow.refuses'))}</p>${blocks}`;
+  }
+
+  #trace(endpoint) {
+    const heading = `<h4>${Html.esc(this.app.t('flow.stepsTitle'))}</h4>`;
     const steps = endpoint.steps || [];
     const further = steps.filter((step) => step.kind !== 'enter');
     if (!further.length) {
       const enter = steps[0] || { class: '', method: endpoint.handler };
-      return `${title}<p>${Html.esc(this.#fill('flow.alone', { class: enter.class, method: enter.method }))}</p>`;
+      return `${heading}<p>${Html.esc(this.#fill('flow.alone', enter))}</p>`;
     }
     const items = steps.map((step) => `<li>${Html.esc(this.#line(step))}</li>`).join('');
-    return `${title}<ol>${items}</ol>`;
+    return `${heading}<ol>${items}</ol>`;
+  }
+
+  #action(method) {
+    const name = method.toLowerCase();
+    if (/^(create|save|insert|add|upsert|store)/.test(name)) return 'write';
+    if (/^(find|get|list|search|read|load|fetch|count)/.test(name)) return 'read';
+    if (/^(update|patch|set|mark|change|edit|rename)/.test(name)) return 'update';
+    if (/^(delete|remove|drop|archive)/.test(name)) return 'remove';
+    if (name.includes('index')) return 'index';
+    if (/^(publish|emit)/.test(name)) return 'publish';
+    if (/^(send|notify|mail)/.test(name)) return 'send';
+    if (name.includes('invite')) return 'invite';
+    if (/^(valid|assert|check|ensure|guard)/.test(name)) return 'check';
+    return 'ask';
   }
 
   #line(step) {
