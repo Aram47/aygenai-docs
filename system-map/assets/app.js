@@ -387,77 +387,466 @@ class ServicePanel {
   }
 }
 
+class FlowGraph {
+  constructor(model) {
+    this.model = model;
+    this.nodes = [];
+    this.edges = [];
+    this.byId = new Map();
+    this.seenEdges = new Set();
+  }
+
+  build() {
+    this.#infrastructure();
+    this.#services();
+    for (const edge of this.model.edges || []) this.#link(edge.from, edge.to, 'link');
+    this.#queues();
+    this.#collections();
+    this.#place();
+    return this;
+  }
+
+  #infrastructure() {
+    this.#add('dream-frontend', 'client', 'dream-frontend');
+    this.#add('dream-admin', 'client', 'dream-admin');
+    this.#add('nginx', 'proxy', 'nginx');
+    this.#add('dream-gw', 'gateway', 'dream-gw');
+  }
+
+  #services() {
+    for (const id of this.model.services || []) this.#add(id, 'service', id);
+  }
+
+  #queues() {
+    for (const flow of this.model.rabbit || []) {
+      for (const route of flow.routes || []) {
+        if (!route.queue) continue;
+        const id = `q:${route.queue}`;
+        this.#add(id, 'queue', route.queue);
+        const node = this.byId.get(id);
+        node.exchange = flow.exchange || node.exchange || '';
+        for (const actor of flow.publishers || []) {
+          for (const service of actor.services || []) this.#link(service, id, 'rabbit');
+        }
+        for (const actor of route.readers || []) {
+          for (const service of actor.services || []) this.#link(id, service, 'rabbit');
+        }
+      }
+    }
+  }
+
+  #collections() {
+    const owners = new Map();
+    for (const endpoint of this.model.endpoints || []) {
+      if (endpoint.kind !== 'grpc' || !endpoint.service || !endpoint.package) continue;
+      const found = owners.get(endpoint.package) ?? new Set();
+      found.add(endpoint.service);
+      owners.set(endpoint.package, found);
+    }
+    for (const collection of this.model.collections || []) {
+      const id = `c:${collection.id}`;
+      this.#add(id, 'collection', collection.name);
+      const node = this.byId.get(id);
+      node.collectionId = collection.id;
+      node.fieldCount = (collection.fields || []).length;
+      for (const service of owners.get(collection.package) || []) this.#link(service, id, 'data');
+    }
+  }
+
+  #add(id, kind, title) {
+    if (this.byId.has(id)) return this.byId.get(id);
+    const node = { id, kind, title, x: 0, y: 0, w: 220, h: 88, exchange: '', collectionId: '', fieldCount: 0 };
+    this.nodes.push(node);
+    this.byId.set(id, node);
+    return node;
+  }
+
+  #link(from, to, kind) {
+    if (!from || !to || from === to || !this.byId.has(from) || !this.byId.has(to)) return;
+    const key = `${from}>${to}`;
+    if (this.seenEdges.has(key)) return;
+    this.seenEdges.add(key);
+    this.edges.push({ from, to, kind });
+  }
+
+  #place() {
+    const width = 220;
+    const height = 88;
+    const gapX = 72;
+    const gapY = 18;
+    const xOf = (column) => 28 + column * (width + gapX);
+    const clients = ['dream-frontend', 'dream-admin'].map((id) => this.byId.get(id)).filter(Boolean);
+    clients.forEach((node, index) => {
+      node.x = xOf(0);
+      node.y = 28 + index * (height + gapY);
+    });
+    const spine = 28 + Math.max(clients.length, 1) * (height + gapY);
+    const mid = 28 + ((clients.length * (height + gapY) - gapY) - height) / 2;
+    for (const [id, column] of [['nginx', 1], ['dream-gw', 2]]) {
+      const node = this.byId.get(id);
+      if (!node) continue;
+      node.x = xOf(column);
+      node.y = Math.max(28, mid);
+    }
+    const queues = new Map();
+    const collections = new Map();
+    for (const node of this.nodes) {
+      if (node.kind === 'queue') this.#group(queues, this.#anchor(node.id, true), node);
+      if (node.kind === 'collection') this.#group(collections, this.#anchor(node.id, false), node);
+    }
+    let y = spine + 20;
+    for (const id of this.model.services || []) {
+      const node = this.byId.get(id);
+      if (!node) continue;
+      const sideQueues = queues.get(id) || [];
+      const sideCollections = collections.get(id) || [];
+      const collectionRows = sideCollections.length ? Math.ceil(sideCollections.length / 2) : 0;
+      const rowHeight = Math.max(
+        height,
+        sideQueues.length ? sideQueues.length * (height + gapY) - gapY : 0,
+        collectionRows ? collectionRows * (height + gapY) - gapY : 0,
+      );
+      node.x = xOf(3);
+      node.y = y;
+      sideQueues.forEach((item, index) => {
+        item.x = xOf(4);
+        item.y = y + index * (height + gapY);
+        item.placed = true;
+      });
+      sideCollections.forEach((item, index) => {
+        item.x = xOf(5) + (index % 2) * (width + 16);
+        item.y = y + Math.floor(index / 2) * (height + gapY);
+        item.placed = true;
+      });
+      y += rowHeight + 32;
+    }
+    const loose = this.nodes.filter((node) => !node.placed && node.kind !== 'client' && node.kind !== 'proxy' && node.kind !== 'gateway' && node.kind !== 'service');
+    loose.forEach((node, index) => {
+      node.x = xOf(3) + (index % 3) * (width + 16);
+      node.y = y + Math.floor(index / 3) * (height + gapY);
+      node.placed = true;
+    });
+    for (const node of this.nodes) {
+      if (node.kind === 'service' || node.kind === 'client' || node.kind === 'proxy' || node.kind === 'gateway') node.placed = true;
+    }
+  }
+
+  #group(map, anchor, node) {
+    if (!anchor || !this.byId.has(anchor) || this.byId.get(anchor).kind !== 'service') {
+      const loose = map.get('') ?? [];
+      loose.push(node);
+      map.set('', loose);
+      return;
+    }
+    const list = map.get(anchor) ?? [];
+    list.push(node);
+    map.set(anchor, list);
+  }
+
+  #anchor(id, preferReader) {
+    if (preferReader) {
+      const readers = this.edges.filter((edge) => edge.from === id && edge.kind === 'rabbit').map((edge) => edge.to);
+      const publishers = this.edges.filter((edge) => edge.to === id && edge.kind === 'rabbit').map((edge) => edge.from);
+      return readers.find((item) => this.#isService(item)) || publishers.find((item) => this.#isService(item)) || '';
+    }
+    const owners = this.edges.filter((edge) => edge.to === id && edge.kind === 'data').map((edge) => edge.from);
+    return owners.find((item) => this.#isService(item)) || '';
+  }
+
+  #isService(id) {
+    return this.byId.get(id)?.kind === 'service';
+  }
+}
+
+class FlowCanvas {
+  constructor(app) {
+    this.app = app;
+    this.graph = app.graph();
+    this.x = 0;
+    this.y = 0;
+    this.scale = 1;
+    this.ready = false;
+    this.panning = false;
+    this.moved = false;
+  }
+
+  html() {
+    const nodes = this.graph.nodes.map((node) => this.#node(node)).join('');
+    return `<div class="flow-viewport" id="flow-viewport" tabindex="0" role="application" aria-label="${Html.esc(this.app.t('nav.map'))}">
+      <p class="visually-hidden" id="flow-help">${Html.esc(this.app.t('canvas.help'))}</p>
+      <div class="flow-controls">
+        <button type="button" class="reset" data-zoom="1.15" aria-label="${Html.esc(this.app.t('canvas.zoomIn'))}">+</button>
+        <button type="button" class="reset" data-zoom="0.87" aria-label="${Html.esc(this.app.t('canvas.zoomOut'))}">−</button>
+        <button type="button" class="reset" data-fit>${Html.esc(this.app.t('canvas.fit'))}</button>
+      </div>
+      <ul class="flow-legend">
+        ${this.#swatch('service')}${this.#swatch('queue')}${this.#swatch('collection')}
+      </ul>
+      <div class="flow-world" id="flow-world">
+        <svg class="edges" id="edges" aria-hidden="true"></svg>
+        ${nodes}
+      </div>
+    </div>`;
+  }
+
+  mount() {
+    this.viewport = document.getElementById('flow-viewport');
+    this.world = document.getElementById('flow-world');
+    if (!this.viewport || !this.world) return;
+    this.#sizeWorld();
+    this.#drawEdges();
+    this.#bind();
+    if (!this.ready) requestAnimationFrame(() => this.fit());
+    else this.apply();
+  }
+
+  apply() {
+    if (!this.world) return;
+    this.world.style.transform = `translate(${this.x}px, ${this.y}px) scale(${this.scale})`;
+  }
+
+  fit() {
+    if (!this.viewport) return;
+    const bounds = this.#bounds();
+    const pad = 36;
+    const width = Math.max(this.viewport.clientWidth, 1);
+    const height = Math.max(this.viewport.clientHeight, 1);
+    const scale = width / (bounds.w + pad * 2);
+    this.scale = Math.min(1, Math.max(0.45, scale));
+    this.x = (width - bounds.w * this.scale) / 2 - bounds.x * this.scale;
+    this.y = 20 - bounds.y * this.scale;
+    this.ready = true;
+    this.apply();
+  }
+
+  queueHtml(id) {
+    const queue = id.slice(2);
+    const lines = [];
+    for (const flow of this.app.model.rabbit || []) {
+      for (const route of flow.routes || []) {
+        if (route.queue !== queue) continue;
+        const readers = this.#names(route.readers);
+        const publishers = this.#names(flow.publishers);
+        lines.push(`<li><strong>${Html.esc(flow.event)}</strong> <span class="muted">${Html.esc(flow.exchange)}</span><div>${Html.esc(this.app.t('detail.publishes'))}: ${Html.esc(publishers)}</div><div>${Html.esc(this.app.t('detail.reads'))}: ${Html.esc(readers)}</div></li>`);
+      }
+    }
+    return this.#detail(this.app.t('canvas.queue'), queue, `<ul class="message-list">${lines.join('') || `<li class="muted">${Html.esc(this.app.t('empty'))}</li>`}</ul>`);
+  }
+
+  collectionHtml(id) {
+    const collection = (this.app.model.collections || []).find((item) => `c:${item.id}` === id);
+    if (!collection) return '';
+    const fields = (collection.fields || []).map((field) => `<li><code>${Html.esc(field.name)}</code> <span class="muted">${Html.esc(field.type)}</span></li>`).join('');
+    const link = `<p><a href="database.html#${encodeURIComponent(collection.id)}">${Html.esc(this.app.t('canvas.openData'))}</a></p>`;
+    const body = `${link}<ul class="fields">${fields}</ul>`;
+    return this.#detail(this.app.t('canvas.collection'), collection.name, body, `${collection.package} · ${collection.className}`);
+  }
+
+  #detail(kicker, title, body, meta = '') {
+    const note = meta ? `<p class="muted">${Html.esc(meta)}</p>` : '';
+    return `<section class="glass detail"><p class="kicker">${Html.esc(kicker)}</p><h2>${Html.esc(title)}</h2>${note}${body}</section>`;
+  }
+
+  #names(actors) {
+    const names = [];
+    for (const actor of actors || []) {
+      const label = actor.services?.[0] || actor.class || actor.package;
+      const text = actor.method ? `${label}.${actor.method}` : label;
+      if (text && !names.includes(text)) names.push(text);
+    }
+    return names.join(', ');
+  }
+
+  #node(node) {
+    const selected = node.id === this.app.node;
+    const related = this.app.node && this.app.related().has(node.id);
+    const classes = ['node', 'flow-node', `kind-${node.kind}`, selected ? 'is-selected' : '', !selected && related ? 'is-related' : ''].filter(Boolean).join(' ');
+    const meta = this.#meta(node);
+    return `<button type="button" class="${classes}" data-node="${Html.esc(node.id)}" aria-pressed="${selected}" title="${Html.esc(node.title)}" style="left:${node.x}px;top:${node.y}px"><span class="kind-label">${Html.esc(this.app.t(`canvas.${this.#labelKey(node.kind)}`))}</span><span class="node-title">${Html.esc(node.title)}</span><small>${Html.esc(meta)}</small></button>`;
+  }
+
+  #labelKey(kind) {
+    if (kind === 'queue') return 'queue';
+    if (kind === 'collection') return 'collection';
+    if (kind === 'client') return 'client';
+    if (kind === 'proxy') return 'proxy';
+    if (kind === 'gateway') return 'gateway';
+    return 'service';
+  }
+
+  #meta(node) {
+    if (node.kind === 'queue') return node.exchange || this.app.t('canvas.queue');
+    if (node.kind === 'collection') return this.app.countPhrase(node.fieldCount, 'fields');
+    return this.app.nodeMeta(node.id);
+  }
+
+  #swatch(kind) {
+    return `<li><span class="swatch kind-${kind}" aria-hidden="true"></span>${Html.esc(this.app.t(`canvas.${kind}`))}</li>`;
+  }
+
+  #bind() {
+    this.viewport.addEventListener('pointerdown', (event) => this.#down(event));
+    this.viewport.addEventListener('pointermove', (event) => this.#move(event));
+    this.viewport.addEventListener('pointerup', () => { this.panning = false; this.viewport.classList.remove('is-panning'); });
+    this.viewport.addEventListener('pointercancel', () => { this.panning = false; });
+    this.viewport.addEventListener('wheel', (event) => this.#wheel(event), { passive: false });
+    this.viewport.addEventListener('keydown', (event) => this.#keys(event));
+    this.viewport.addEventListener('click', (event) => this.#controls(event));
+    this.viewport.addEventListener('click', (event) => {
+      if (!this.moved) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.moved = false;
+    }, true);
+  }
+
+  #down(event) {
+    if (event.button !== 0 || event.target.closest('.flow-controls, .flow-node')) return;
+    this.panning = true;
+    this.moved = false;
+    this.start = { x: event.clientX, y: event.clientY, tx: this.x, ty: this.y };
+    this.viewport.classList.add('is-panning');
+    this.viewport.setPointerCapture(event.pointerId);
+  }
+
+  #move(event) {
+    if (!this.panning || !this.start) return;
+    const dx = event.clientX - this.start.x;
+    const dy = event.clientY - this.start.y;
+    if (Math.hypot(dx, dy) > 4) this.moved = true;
+    this.x = this.start.tx + dx;
+    this.y = this.start.ty + dy;
+    this.apply();
+  }
+
+  #wheel(event) {
+    event.preventDefault();
+    const factor = event.deltaY < 0 ? 1.08 : 0.92;
+    this.#zoomAt(factor, event.clientX, event.clientY);
+  }
+
+  #controls(event) {
+    const zoom = event.target.closest('[data-zoom]');
+    if (zoom) {
+      event.stopPropagation();
+      const rect = this.viewport.getBoundingClientRect();
+      this.#zoomAt(Number(zoom.dataset.zoom), rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return;
+    }
+    if (event.target.closest('[data-fit]')) {
+      event.stopPropagation();
+      this.fit();
+    }
+  }
+
+  #keys(event) {
+    if (event.target !== this.viewport) return;
+    const step = 48;
+    if (event.key === 'ArrowLeft') this.x += step;
+    else if (event.key === 'ArrowRight') this.x -= step;
+    else if (event.key === 'ArrowUp') this.y += step;
+    else if (event.key === 'ArrowDown') this.y -= step;
+    else if (event.key === '+' || event.key === '=') this.#zoomAt(1.15, ...this.#center());
+    else if (event.key === '-' || event.key === '_') this.#zoomAt(0.87, ...this.#center());
+    else if (event.key === '0') this.fit();
+    else return;
+    event.preventDefault();
+    this.apply();
+  }
+
+  #center() {
+    const rect = this.viewport.getBoundingClientRect();
+    return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+  }
+
+  #zoomAt(factor, clientX, clientY) {
+    const rect = this.viewport.getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    const next = Math.min(1.8, Math.max(0.12, this.scale * factor));
+    const wx = (px - this.x) / this.scale;
+    const wy = (py - this.y) / this.scale;
+    this.scale = next;
+    this.x = px - wx * next;
+    this.y = py - wy * next;
+    this.ready = true;
+    this.apply();
+  }
+
+  #bounds() {
+    let maxX = 1;
+    let maxY = 1;
+    let minX = 0;
+    let minY = 0;
+    for (const node of this.graph.nodes) {
+      minX = Math.min(minX, node.x);
+      minY = Math.min(minY, node.y);
+      maxX = Math.max(maxX, node.x + node.w);
+      maxY = Math.max(maxY, node.y + node.h);
+    }
+    return { x: minX, y: minY, w: maxX - minX + 48, h: maxY - minY + 48 };
+  }
+
+  #sizeWorld() {
+    const bounds = this.#bounds();
+    this.world.style.width = `${bounds.w + bounds.x}px`;
+    this.world.style.height = `${bounds.h + bounds.y}px`;
+  }
+
+  #drawEdges() {
+    const svg = document.getElementById('edges');
+    if (!svg) return;
+    const bounds = this.#bounds();
+    const width = bounds.w + bounds.x;
+    const height = bounds.h + bounds.y;
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.setAttribute('width', String(width));
+    svg.setAttribute('height', String(height));
+    const selected = this.app.node;
+    const paths = this.graph.edges.map((edge) => {
+      const from = this.graph.byId.get(edge.from);
+      const to = this.graph.byId.get(edge.to);
+      if (!from || !to) return '';
+      const x1 = from.x + from.w;
+      const y1 = from.y + from.h / 2;
+      const x2 = to.x;
+      const y2 = to.y + to.h / 2;
+      const mid = (x1 + x2) / 2;
+      const active = selected && (edge.from === selected || edge.to === selected);
+      const dim = selected && !active;
+      const classes = [edge.kind, active ? 'is-active' : '', dim ? 'is-dim' : ''].filter(Boolean).join(' ');
+      return `<path d="M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}" class="${classes}" marker-end="url(#arrow)"></path>`;
+    }).join('');
+    svg.innerHTML = `<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z"></path></marker></defs>${paths}`;
+  }
+}
+
 class ArchitectureMap {
   constructor(app) {
     this.app = app;
     this.panel = new ServicePanel(app);
+    this.canvas = new FlowCanvas(app);
   }
 
   html() {
     return `<p class="lede">${Html.esc(this.app.t('mapLede'))}</p>
       <section class="glass map" aria-label="${Html.esc(this.app.t('nav.map'))}">
-        <div class="stage" id="stage">
-          <svg class="edges" id="edges" aria-hidden="true"></svg>
-          ${this.#diagram()}
-        </div>
+        ${this.canvas.html()}
       </section>
-      ${this.panel.html(this.app.node)}
+      ${this.#detail()}
       ${this.app.catalog.html()}`;
   }
 
-  #diagram() {
-    const related = this.app.related();
-    const clients = this.#node('dream-frontend', related) + this.#node('dream-admin', related);
-    const services = this.app.model.services.map((id) => this.#node(id, related)).join('');
-    return `<div class="layer" data-layer="clients">${clients}</div>
-      <p class="flow">${Html.esc(this.app.t('layers.http'))}</p>
-      <div class="layer" data-layer="proxy">${this.#node('nginx', related)}</div>
-      <p class="flow">${Html.esc(this.app.t('layers.proxy'))}</p>
-      <div class="layer" data-layer="gateway">${this.#node('dream-gw', related)}</div>
-      <p class="flow">${Html.esc(this.app.t('layers.grpc'))}</p>
-      <div class="services" data-layer="services">${services}</div>`;
+  mount() {
+    this.canvas.mount();
   }
 
-  #node(id, related) {
-    const selected = id === this.app.node;
-    const classes = ['node', selected ? 'is-selected' : '', !selected && this.app.node && related.has(id) ? 'is-related' : ''].filter(Boolean).join(' ');
-    const blurb = this.app.copy().services[id] || '';
-    return `<button type="button" class="${classes}" data-node="${Html.esc(id)}" aria-pressed="${selected}" title="${Html.esc(blurb)}"><span>${Html.esc(id)}</span><small>${Html.esc(this.app.nodeMeta(id))}</small></button>`;
-  }
-
-  drawEdges() {
-    const stage = document.getElementById('stage');
-    const svg = document.getElementById('edges');
-    if (!stage || !svg) return;
-    const origin = svg.getBoundingClientRect();
-    const width = stage.clientWidth;
-    const height = stage.clientHeight;
-    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-    svg.setAttribute('width', String(width));
-    svg.setAttribute('height', String(height));
-    const boxes = new Map();
-    for (const button of stage.querySelectorAll('[data-node]')) {
-      const rect = button.getBoundingClientRect();
-      boxes.set(button.dataset.node, {
-        x: rect.left - origin.left + rect.width / 2,
-        top: rect.top - origin.top,
-        bottom: rect.bottom - origin.top,
-      });
-    }
-    const selected = this.app.node;
-    const paths = (this.app.model.edges || []).map((edge) => {
-      const from = boxes.get(edge.from);
-      const to = boxes.get(edge.to);
-      if (!from || !to) return '';
-      const y1 = from.bottom;
-      const y2 = to.top;
-      const mid = (y1 + y2) / 2;
-      const active = selected && (edge.from === selected || edge.to === selected);
-      const dim = selected && !active;
-      const classes = [active ? 'is-active' : '', dim ? 'is-dim' : ''].filter(Boolean).join(' ');
-      return `<path d="M ${from.x} ${y1} C ${from.x} ${mid}, ${to.x} ${mid}, ${to.x} ${y2}" class="${classes}"></path>`;
-    }).join('');
-    svg.innerHTML = paths;
+  #detail() {
+    const id = this.app.node;
+    if (!id) return '';
+    if (id.startsWith('q:')) return this.canvas.queueHtml(id);
+    if (id.startsWith('c:')) return this.canvas.collectionHtml(id);
+    return this.panel.html(id);
   }
 }
 
@@ -514,8 +903,77 @@ class DatabasePage {
         <span class="relation-name">${Html.esc(collection.name)}</span>
         <div class="pills">${services || `<span class="muted">${Html.esc(this.app.t('empty'))}</span>`}</div>
       </div>
+      ${this.#json(collection)}
       <div class="table-scroll">${this.#table(collection.fields)}</div>
     </article>`;
+  }
+
+  #json(collection) {
+    const open = this.app.jsonOpen;
+    const text = JSON.stringify(this.#model(collection), null, 2);
+    return `<div class="json-bar">
+      <button type="button" class="reset" data-json aria-expanded="${open}" aria-controls="collection-json">${Html.esc(this.app.t('data.json'))}</button>
+    </div>
+    <section id="collection-json" class="json-panel" ${open ? '' : 'hidden'}>
+      <div class="json-bar">
+        <button type="button" class="reset" data-copy>${Html.esc(this.app.t('data.copy'))}</button>
+        <p id="copy-status" class="muted" role="status"></p>
+      </div>
+      <pre class="json-view"><code>${Html.esc(text)}</code></pre>
+    </section>`;
+  }
+
+  paintJson() {
+    const panel = document.getElementById('collection-json');
+    const button = document.querySelector('[data-json]');
+    if (!panel || !button) return;
+    const open = Boolean(this.app.jsonOpen);
+    button.setAttribute('aria-expanded', String(open));
+    panel.hidden = !open;
+    if (open) panel.querySelector('[data-copy]')?.focus();
+    else button.focus();
+  }
+
+  async copyJson() {
+    const code = document.querySelector('#collection-json code');
+    const status = document.getElementById('copy-status');
+    if (!code || !status) return;
+    const text = code.textContent || '';
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      copied = this.#copySelection(code);
+    }
+    status.textContent = this.app.t(copied ? 'data.copied' : 'data.copyFailed');
+  }
+
+  #model(collection) {
+    return {
+      name: collection.name,
+      package: collection.package,
+      className: collection.className,
+      schemaName: collection.schemaName,
+      file: collection.file,
+      services: collection.services,
+      fields: collection.fields,
+    };
+  }
+
+  #copySelection(code) {
+    const range = document.createRange();
+    range.selectNodeContents(code);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch {
+      copied = false;
+    }
+    return copied;
   }
 
   #visible() {
@@ -574,6 +1032,7 @@ class MapApp {
     this.queries = { map: '', api: '', services: '', issues: '', roadmap: '', database: '' };
     this.pendingFocus = false;
     this.flowId = '';
+    this.jsonOpen = false;
     this.flowView = new EndpointFlowView(this);
     this.catalog = new CatalogPage(this);
     this.library = new LibraryPage(this);
@@ -609,9 +1068,16 @@ class MapApp {
     document.body.addEventListener('click', (event) => this.#onClick(event));
     document.body.addEventListener('input', (event) => this.#onInput(event));
     document.body.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape' || !this.flowId) return;
-      this.flowId = '';
-      this.#paintResults();
+      if (event.key !== 'Escape') return;
+      if (this.flowId) {
+        this.flowId = '';
+        this.#paintResults();
+        return;
+      }
+      if (this.section === 'database' && this.jsonOpen) {
+        this.jsonOpen = false;
+        this.database.paintJson();
+      }
     });
     window.addEventListener('hashchange', () => {
       this.#readRoute();
@@ -619,11 +1085,20 @@ class MapApp {
       this.render();
     });
     window.addEventListener('resize', () => {
-      if (this.section === 'map') this.map.drawEdges();
+      if (this.section === 'map') this.map.canvas.apply();
     });
   }
 
   #onClick(event) {
+    if (event.target.closest('[data-json]') && this.section === 'database') {
+      this.jsonOpen = !this.jsonOpen;
+      this.database.paintJson();
+      return;
+    }
+    if (event.target.closest('[data-copy]') && this.section === 'database') {
+      this.database.copyJson();
+      return;
+    }
     const flow = event.target.closest('[data-flow]');
     if (flow && (this.section === 'map' || this.section === 'api')) {
       const next = flow.dataset.flow;
@@ -724,10 +1199,7 @@ class MapApp {
     document.getElementById('top').innerHTML = this.#headerHtml();
     document.getElementById('content').innerHTML = this.#sectionHtml();
     document.getElementById('foot').textContent = this.t('foot').replace('{date}', this.model.generatedOn);
-    if (this.section === 'map') {
-      this.map.drawEdges();
-      requestAnimationFrame(() => this.map.drawEdges());
-    }
+    if (this.section === 'map') this.map.mount();
     const narrow = window.innerWidth < 960;
     if (narrow && this.docId) {
       document.getElementById('article')?.scrollIntoView({ behavior: this.#motion(), block: 'start' });
@@ -835,7 +1307,17 @@ class MapApp {
     if (this.section !== 'map' && this.section !== 'api') return '';
     const visible = this.visibleEndpoints().length;
     const text = this.t('shown').replace('{visible}', String(visible)).replace('{total}', String(this.model.endpoints.length));
+    if (this.annex(this.node)) return text;
     return this.node ? `${text} · ${this.node}` : text;
+  }
+
+  annex(id) {
+    return Boolean(id && (id.startsWith('q:') || id.startsWith('c:')));
+  }
+
+  graph() {
+    if (!this.flowGraph) this.flowGraph = new FlowGraph(this.model).build();
+    return this.flowGraph;
   }
 
   visibleEndpoints() {
@@ -843,7 +1325,7 @@ class MapApp {
     const filter = this.filters[key] || { kind: 'all', verb: 'all' };
     const query = (this.queries[key] || '').trim().toLowerCase();
     return this.model.endpoints.filter((endpoint) => {
-      if (this.node && !(endpoint.filters || []).includes(this.node) && endpoint.service !== this.node) return false;
+      if (this.node && !this.annex(this.node) && !(endpoint.filters || []).includes(this.node) && endpoint.service !== this.node) return false;
       if (filter.kind !== 'all' && endpoint.kind !== filter.kind) return false;
       if (filter.verb !== 'all' && endpoint.verb !== filter.verb) return false;
       if (!query) return true;
@@ -878,31 +1360,11 @@ class MapApp {
     const related = new Set();
     if (!this.node) return related;
     related.add(this.node);
-    for (const edge of this.model.edges) {
+    for (const edge of this.graph().edges) {
       if (edge.from === this.node) related.add(edge.to);
       if (edge.to === this.node) related.add(edge.from);
     }
-    const packages = this.#packagesOf(this.node);
-    const owns = (actor) => packages.has(actor.package) || (actor.services || []).includes(this.node);
-    for (const flow of this.model.rabbit || []) {
-      const actors = [...flow.publishers, ...flow.routes.flatMap((route) => route.readers)];
-      if (!actors.some(owns)) continue;
-      for (const actor of actors) {
-        if (owns(actor)) continue;
-        for (const service of actor.services || []) related.add(service);
-      }
-    }
     return related;
-  }
-
-  #packagesOf(node) {
-    const packages = new Set();
-    for (const endpoint of this.model.endpoints) {
-      if (endpoint.service === node || (endpoint.filters || []).includes(node)) {
-        if (endpoint.package) packages.add(endpoint.package);
-      }
-    }
-    return packages;
   }
 
   nodeMeta(id) {
